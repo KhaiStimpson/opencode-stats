@@ -355,8 +355,8 @@ fn build_x_labels(days: &[NaiveDate], range: TimeRange) -> Vec<String> {
     }
 
     match range {
-        TimeRange::Last7Days => days.iter().map(format_label).collect(),
-        TimeRange::Last30Days => {
+        TimeRange::Today | TimeRange::Last7Days => days.iter().map(format_label).collect(),
+        TimeRange::Last30Days | TimeRange::ThisMonth => {
             let step = 5;
             let last = days.len() - 1;
             let mut labels: Vec<String> = (0..last)

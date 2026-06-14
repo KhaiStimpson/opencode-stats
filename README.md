@@ -25,7 +25,8 @@ A terminal dashboard for OpenCode usage statistics.
 - Automatically reads OpenCode local database, or loads export files via `--json`
 - Displays total tokens, costs, session count, message count, prompt count, and other overview metrics
 - View usage breakdown by model and provider
-- Supports three time ranges: all time, last 7 days, and last 30 days
+- Supports five time ranges: all time, today, this month, last 7 days, and last 30 days
+- Automatically refreshes the selected data source every 30 seconds
 - Built-in 365-day activity heatmap for observing long-term usage trends
 - Supports dark / light theme via command-line argument
 - Copy current view to clipboard: prioritize image export (share card), with automatic fallback to text summary
@@ -155,7 +156,7 @@ Once the program is running, you can quickly navigate pages and time ranges usin
 - `Tab` / `Left` / `Right` / `h` / `l` — Switch pages
 - `Up` / `Down` / `j` / `k` — Move focus within `Models` / `Providers` pages
 - `r` — Cycle through time ranges
-- `1` / `2` / `3` — Quickly switch time ranges
+- `1` / `2` / `3` / `4` / `5` — Quickly switch time ranges
 - `Ctrl+S` — Copy current view to clipboard
 - `q` / `Esc` / `Ctrl+C` — Exit the program
 
@@ -170,6 +171,10 @@ Time ranges:
 - `All time`
 - `Last 7 days`
 - `Last 30 days`
+- `Today`
+- `This month`
+
+The dashboard automatically reloads the selected SQLite database or JSON input every 30 seconds while it is running.
 
 ## Data sources and pricing
 

@@ -6,6 +6,8 @@ pub enum TimeRange {
     All,
     Last30Days,
     Last7Days,
+    Today,
+    ThisMonth,
 }
 
 impl TimeRange {
@@ -14,6 +16,8 @@ impl TimeRange {
             Self::All => "All time",
             Self::Last30Days => "Last 30 days",
             Self::Last7Days => "Last 7 days",
+            Self::Today => "Today",
+            Self::ThisMonth => "This month",
         }
     }
 
@@ -21,7 +25,9 @@ impl TimeRange {
         match self {
             Self::All => Self::Last7Days,
             Self::Last7Days => Self::Last30Days,
-            Self::Last30Days => Self::All,
+            Self::Last30Days => Self::Today,
+            Self::Today => Self::ThisMonth,
+            Self::ThisMonth => Self::All,
         }
     }
 
@@ -30,6 +36,8 @@ impl TimeRange {
             '1' => Some(Self::All),
             '2' => Some(Self::Last7Days),
             '3' => Some(Self::Last30Days),
+            '4' => Some(Self::Today),
+            '5' => Some(Self::ThisMonth),
             _ => None,
         }
     }
@@ -39,6 +47,8 @@ impl TimeRange {
             Self::All => None,
             Self::Last30Days => Some(today - Duration::days(29)),
             Self::Last7Days => Some(today - Duration::days(6)),
+            Self::Today => Some(today),
+            Self::ThisMonth => Some(month_start(today)),
         }
     }
 }
@@ -70,14 +80,73 @@ pub fn in_range(date: NaiveDate, range: TimeRange, today: NaiveDate) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TimeRange, custom_week_start};
+    use super::{TimeRange, custom_week_start, in_range, month_start};
     use chrono::NaiveDate;
 
     #[test]
     fn cycles_ranges() {
         assert_eq!(TimeRange::All.cycle(), TimeRange::Last7Days);
         assert_eq!(TimeRange::Last7Days.cycle(), TimeRange::Last30Days);
-        assert_eq!(TimeRange::Last30Days.cycle(), TimeRange::All);
+        assert_eq!(TimeRange::Last30Days.cycle(), TimeRange::Today);
+        assert_eq!(TimeRange::Today.cycle(), TimeRange::ThisMonth);
+        assert_eq!(TimeRange::ThisMonth.cycle(), TimeRange::All);
+    }
+
+    #[test]
+    fn maps_range_shortcuts() {
+        assert_eq!(TimeRange::from_shortcut('1'), Some(TimeRange::All));
+        assert_eq!(TimeRange::from_shortcut('2'), Some(TimeRange::Last7Days));
+        assert_eq!(TimeRange::from_shortcut('3'), Some(TimeRange::Last30Days));
+        assert_eq!(TimeRange::from_shortcut('4'), Some(TimeRange::Today));
+        assert_eq!(TimeRange::from_shortcut('5'), Some(TimeRange::ThisMonth));
+        assert_eq!(TimeRange::from_shortcut('6'), None);
+    }
+
+    #[test]
+    fn today_only_includes_current_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 14).unwrap();
+
+        assert!(in_range(today, TimeRange::Today, today));
+        assert!(!in_range(
+            NaiveDate::from_ymd_opt(2026, 6, 13).unwrap(),
+            TimeRange::Today,
+            today
+        ));
+        assert!(!in_range(
+            NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+            TimeRange::Today,
+            today
+        ));
+    }
+
+    #[test]
+    fn this_month_includes_month_to_date() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 14).unwrap();
+
+        assert_eq!(
+            TimeRange::ThisMonth.start_date(today),
+            Some(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap())
+        );
+        assert_eq!(
+            month_start(today),
+            NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()
+        );
+        assert!(in_range(
+            NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            TimeRange::ThisMonth,
+            today
+        ));
+        assert!(in_range(today, TimeRange::ThisMonth, today));
+        assert!(!in_range(
+            NaiveDate::from_ymd_opt(2026, 5, 31).unwrap(),
+            TimeRange::ThisMonth,
+            today
+        ));
+        assert!(!in_range(
+            NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+            TimeRange::ThisMonth,
+            today
+        ));
     }
 
     #[test]

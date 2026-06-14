@@ -209,10 +209,112 @@ mod tests {
         AppData, DataSourceKind, ImportStats, MessageRecord, SessionRecord, TokenUsage, UsageEvent,
     };
     use crate::utils::pricing::ZeroCostBehavior;
-    use crate::utils::time::TimeRange;
-    use chrono::{Local, TimeZone};
+    use crate::utils::time::{TimeRange, current_local_date, month_start};
+    use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    fn empty_pricing_catalog() -> PricingCatalog {
+        PricingCatalog {
+            models: BTreeMap::new(),
+            cache_path: PathBuf::from("/tmp/models.json"),
+            refresh_needed: false,
+            availability: PricingAvailability::Empty,
+            load_notice: None,
+        }
+    }
+
+    fn usage_event_on(date: NaiveDate, session_id: &str, input_tokens: u64) -> UsageEvent {
+        let created_at = Local
+            .with_ymd_and_hms(date.year(), date.month(), date.day(), 9, 30, 0)
+            .single()
+            .unwrap();
+
+        UsageEvent {
+            session_id: session_id.to_string(),
+            parent_session_id: None,
+            session_title: None,
+            session_started_at: Some(created_at),
+            session_archived_at: None,
+            project_name: None,
+            project_path: None,
+            provider_id: Some("openai".to_string()),
+            model_id: "gpt-5".to_string(),
+            agent: None,
+            finish_reason: Some("stop".to_string()),
+            tokens: TokenUsage {
+                input: input_tokens,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            created_at: Some(created_at),
+            completed_at: Some(created_at),
+            stored_cost_usd: None,
+            source: DataSourceKind::Json,
+        }
+    }
+
+    #[test]
+    fn today_range_counts_only_current_local_day() {
+        let today = current_local_date();
+        let data = AppData {
+            events: vec![
+                usage_event_on(today, "ses_today", 10),
+                usage_event_on(today - Duration::days(1), "ses_yesterday", 20),
+            ],
+            messages: Vec::new(),
+            session_records: Vec::new(),
+            import_stats: ImportStats::default(),
+            sessions: Vec::new(),
+            source: DataSourceKind::Json,
+        };
+        let pricing = empty_pricing_catalog();
+
+        let snapshot = build_snapshot(
+            &data,
+            &pricing,
+            TimeRange::Today,
+            ZeroCostBehavior::KeepZero,
+        );
+
+        assert_eq!(snapshot.overview.total_tokens, 10);
+        assert_eq!(snapshot.overview.sessions, 1);
+        assert_eq!(snapshot.models.len(), 1);
+        assert_eq!(snapshot.models[0].total_tokens, 10);
+    }
+
+    #[test]
+    fn this_month_range_counts_month_to_date() {
+        let today = current_local_date();
+        let first_day = month_start(today);
+        let before_month = first_day - Duration::days(1);
+        let data = AppData {
+            events: vec![
+                usage_event_on(first_day, "ses_month_start", 10),
+                usage_event_on(today, "ses_today", 20),
+                usage_event_on(before_month, "ses_previous_month", 40),
+            ],
+            messages: Vec::new(),
+            session_records: Vec::new(),
+            import_stats: ImportStats::default(),
+            sessions: Vec::new(),
+            source: DataSourceKind::Json,
+        };
+        let pricing = empty_pricing_catalog();
+
+        let snapshot = build_snapshot(
+            &data,
+            &pricing,
+            TimeRange::ThisMonth,
+            ZeroCostBehavior::KeepZero,
+        );
+
+        assert_eq!(snapshot.overview.total_tokens, 30);
+        assert_eq!(snapshot.overview.sessions, 2);
+        assert_eq!(snapshot.models.len(), 1);
+        assert_eq!(snapshot.models[0].total_tokens, 30);
+    }
 
     #[test]
     fn overview_counts_match_even_without_session_records() {

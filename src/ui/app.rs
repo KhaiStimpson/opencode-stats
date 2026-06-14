@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::io::stdout;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local};
 use color_eyre::eyre::Result;
 use colored::{ColoredString, Colorize};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -14,7 +15,8 @@ use tokio::sync::mpsc;
 
 use crate::analytics::{AnalyticsSnapshot, build_snapshot};
 use crate::cache::models_cache::{PricingCatalog, refresh_remote_models};
-use crate::db::models::AppData;
+use crate::db::models::{AppData, InputOptions};
+use crate::db::queries::load_app_data;
 use crate::ui::export::render_share_card;
 use crate::ui::models::MAX_QUERY_LEN;
 use crate::ui::models::{SearchState, render_models, render_providers};
@@ -28,6 +30,7 @@ use crate::utils::time::TimeRange;
 const VIEWPORT_HEIGHT: u16 = 23;
 const STATUS_TTL: Duration = Duration::from_secs(1);
 const TICK_TIME_MS: u16 = 200;
+const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 struct StatusMessage {
@@ -45,6 +48,12 @@ struct ClipboardJob {
 #[derive(Debug)]
 struct ClipboardUpdate {
     message: String,
+}
+
+#[derive(Debug)]
+struct DataRefreshUpdate {
+    result: std::result::Result<AppData, String>,
+    refreshed_at: DateTime<Local>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -74,6 +83,7 @@ impl Page {
 }
 
 pub struct App {
+    pub input_options: InputOptions,
     pub data: AppData,
     pub pricing: PricingCatalog,
     pub snapshot: AnalyticsSnapshot,
@@ -90,10 +100,14 @@ pub struct App {
     clipboard_sender: mpsc::UnboundedSender<ClipboardUpdate>,
     clipboard_updates: mpsc::UnboundedReceiver<ClipboardUpdate>,
     copy_in_progress: bool,
+    data_refresh_sender: mpsc::UnboundedSender<DataRefreshUpdate>,
+    data_refresh_updates: mpsc::UnboundedReceiver<DataRefreshUpdate>,
+    refresh_in_progress: bool,
 }
 
 impl App {
     pub fn new(
+        input_options: InputOptions,
         data: AppData,
         pricing: PricingCatalog,
         theme: Theme,
@@ -102,12 +116,14 @@ impl App {
         let snapshot = build_snapshot(&data, &pricing, TimeRange::All, zero_cost_behavior);
         let (sender, receiver) = mpsc::unbounded_channel();
         let (clipboard_sender, clipboard_updates) = mpsc::unbounded_channel();
+        let (data_refresh_sender, data_refresh_updates) = mpsc::unbounded_channel();
         if pricing.refresh_needed {
             let cache_path = pricing.cache_path.clone();
             tokio::spawn(refresh_remote_models(cache_path, sender));
         }
 
         let mut app = Self {
+            input_options,
             data,
             pricing,
             snapshot,
@@ -124,6 +140,9 @@ impl App {
             clipboard_sender,
             clipboard_updates,
             copy_in_progress: false,
+            data_refresh_sender,
+            data_refresh_updates,
+            refresh_in_progress: false,
         };
 
         let notices = [
@@ -176,6 +195,11 @@ impl App {
     async fn run_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let mut event_stream = EventStream::new();
         let mut tick = tokio::time::interval(Duration::from_millis(TICK_TIME_MS as _));
+        let mut auto_refresh = tokio::time::interval_at(
+            tokio::time::Instant::now() + AUTO_REFRESH_INTERVAL,
+            AUTO_REFRESH_INTERVAL,
+        );
+        auto_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while !self.should_quit {
             self.clear_expired_status();
@@ -204,6 +228,12 @@ impl App {
                     self.copy_in_progress = false;
                     self.set_status(update.message);
                 }
+                Some(update) = self.data_refresh_updates.recv() => {
+                    self.apply_data_refresh_result(update.result, update.refreshed_at);
+                }
+                _ = auto_refresh.tick() => {
+                    self.start_data_refresh();
+                }
                 _ = tick.tick() => {}
             }
         }
@@ -217,6 +247,84 @@ impl App {
             self.range,
             self.zero_cost_behavior,
         );
+    }
+
+    fn start_data_refresh(&mut self) {
+        if self.refresh_in_progress {
+            return;
+        }
+
+        self.refresh_in_progress = true;
+        let sender = self.data_refresh_sender.clone();
+        let input_options = self.input_options.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = load_app_data(&input_options).map_err(|err| format!("{err}"));
+            let _ = sender.send(DataRefreshUpdate {
+                result,
+                refreshed_at: Local::now(),
+            });
+        });
+    }
+
+    fn apply_data_refresh_result(
+        &mut self,
+        result: std::result::Result<AppData, String>,
+        refreshed_at: DateTime<Local>,
+    ) {
+        self.refresh_in_progress = false;
+        match result {
+            Ok(data) => self.apply_data_refresh(data, refreshed_at),
+            Err(message) => self.set_status(format!("Usage data refresh failed: {message}")),
+        }
+    }
+
+    fn apply_data_refresh(&mut self, data: AppData, refreshed_at: DateTime<Local>) {
+        self.data = data;
+        self.recompute();
+        self.clamp_focus();
+        self.rebuild_search_after_refresh();
+        self.set_status(format!(
+            "Usage data refreshed at {}",
+            refreshed_at.format("%H:%M:%S")
+        ));
+    }
+
+    fn clamp_focus(&mut self) {
+        self.focused_model_index =
+            clamp_index(self.focused_model_index, self.snapshot.models.len());
+        self.focused_provider_index =
+            clamp_index(self.focused_provider_index, self.snapshot.providers.len());
+    }
+
+    fn rebuild_search_after_refresh(&mut self) {
+        let Some(search) = self.search.take() else {
+            return;
+        };
+
+        let (ids, focused) = match self.page {
+            Page::Models => (
+                self.snapshot
+                    .models
+                    .iter()
+                    .map(|row| row.model_id.clone())
+                    .collect::<Vec<_>>(),
+                self.focused_model_index,
+            ),
+            Page::Providers => (
+                self.snapshot
+                    .providers
+                    .iter()
+                    .map(|row| row.provider_id.clone())
+                    .collect::<Vec<_>>(),
+                self.focused_provider_index,
+            ),
+            Page::Overview => return,
+        };
+
+        let mut rebuilt = SearchState::new(ids, focused);
+        rebuilt.query = search.query;
+        rebuilt.update_filter();
+        self.search = Some(rebuilt);
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
@@ -275,11 +383,13 @@ impl App {
             segment_span("Overview", self.page == Page::Overview, theme),
             segment_span("Models", self.page == Page::Models, theme),
             segment_span("Providers", self.page == Page::Providers, theme),
-            ratatui::text::Span::raw("    "),
-            segment_span(" All ", self.range == TimeRange::All, theme),
-            segment_span("7 Days", self.range == TimeRange::Last7Days, theme),
-            segment_span("30 Days", self.range == TimeRange::Last30Days, theme),
-            ratatui::text::Span::raw("    "),
+            ratatui::text::Span::raw("  "),
+            segment_span("All", self.range == TimeRange::All, theme),
+            segment_span("7d", self.range == TimeRange::Last7Days, theme),
+            segment_span("30d", self.range == TimeRange::Last30Days, theme),
+            segment_span("Today", self.range == TimeRange::Today, theme),
+            segment_span("Month", self.range == TimeRange::ThisMonth, theme),
+            ratatui::text::Span::raw("  "),
             ratatui::text::Span::styled(format!("{:?}", self.data.source), theme.muted_style()),
         ]);
 
@@ -291,7 +401,7 @@ impl App {
             .status_message
             .as_ref()
             .map(|status| status.text.as_str())
-            .unwrap_or("<tab> ←/→ h/l pages | r cycle | 1/2/3 pick | <ctrl-s> share | q exit");
+            .unwrap_or("<tab> pages | r range | 1-5 pick | ^S share | auto 30s | q exit");
         frame.render_widget(
             ratatui::widgets::Paragraph::new(status).style(theme.muted_style()),
             area,
@@ -557,6 +667,10 @@ impl App {
     }
 }
 
+fn clamp_index(index: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { index.min(len - 1) }
+}
+
 fn copy_clipboard_job(job: ClipboardJob) -> Result<String> {
     match copy_image_to_clipboard(job.buffer, job.theme) {
         Ok(()) => Ok("Successfully copied to your clipboard".to_string()),
@@ -650,5 +764,143 @@ pub fn print_exit_art(theme_kind: ThemeKind) {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+    use crate::cache::models_cache::{PricingAvailability, PricingCatalog};
+    use crate::db::models::{
+        AppData, DataSourceKind, ImportStats, InputOptions, TokenUsage, UsageEvent,
+    };
+    use crate::ui::theme::Theme;
+    use crate::utils::pricing::ZeroCostBehavior;
+    use chrono::{Datelike, Local, NaiveDate, TimeZone};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn empty_pricing_catalog() -> PricingCatalog {
+        PricingCatalog {
+            models: BTreeMap::new(),
+            cache_path: PathBuf::from("/tmp/models.json"),
+            refresh_needed: false,
+            availability: PricingAvailability::Empty,
+            load_notice: None,
+        }
+    }
+
+    fn usage_event_on(
+        date: NaiveDate,
+        session_id: &str,
+        provider_id: &str,
+        model_id: &str,
+        input_tokens: u64,
+    ) -> UsageEvent {
+        let created_at = Local
+            .with_ymd_and_hms(date.year(), date.month(), date.day(), 9, 30, 0)
+            .single()
+            .unwrap();
+
+        UsageEvent {
+            session_id: session_id.to_string(),
+            parent_session_id: None,
+            session_title: None,
+            session_started_at: Some(created_at),
+            session_archived_at: None,
+            project_name: None,
+            project_path: None,
+            provider_id: Some(provider_id.to_string()),
+            model_id: model_id.to_string(),
+            agent: None,
+            finish_reason: Some("stop".to_string()),
+            tokens: TokenUsage {
+                input: input_tokens,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            created_at: Some(created_at),
+            completed_at: Some(created_at),
+            stored_cost_usd: None,
+            source: DataSourceKind::Json,
+        }
+    }
+
+    fn app_data(events: Vec<UsageEvent>) -> AppData {
+        AppData {
+            events,
+            messages: Vec::new(),
+            session_records: Vec::new(),
+            import_stats: ImportStats::default(),
+            sessions: Vec::new(),
+            source: DataSourceKind::Json,
+        }
+    }
+
+    fn test_app(data: AppData) -> App {
+        App::new(
+            InputOptions {
+                database_path: None,
+                json_path: None,
+            },
+            data,
+            empty_pricing_catalog(),
+            Theme::builtin_dark(),
+            ZeroCostBehavior::KeepZero,
+        )
+    }
+
+    #[test]
+    fn successful_refresh_replaces_data_and_clamps_focus() {
+        let date = Local::now().date_naive();
+        let mut app = test_app(app_data(vec![usage_event_on(
+            date, "ses_old", "openai", "gpt-5", 10,
+        )]));
+        app.focused_model_index = 10;
+        app.focused_provider_index = 10;
+        app.refresh_in_progress = true;
+
+        app.apply_data_refresh_result(
+            Ok(app_data(vec![usage_event_on(
+                date,
+                "ses_new",
+                "anthropic",
+                "claude-sonnet",
+                20,
+            )])),
+            Local
+                .with_ymd_and_hms(date.year(), date.month(), date.day(), 10, 0, 0)
+                .single()
+                .unwrap(),
+        );
+
+        assert!(!app.refresh_in_progress);
+        assert_eq!(app.snapshot.overview.total_tokens, 20);
+        assert_eq!(app.focused_model_index, 0);
+        assert_eq!(app.focused_provider_index, 0);
+        assert_eq!(app.snapshot.models[0].model_id, "claude-sonnet");
+        assert_eq!(app.snapshot.providers[0].provider_id, "anthropic");
+    }
+
+    #[test]
+    fn failed_refresh_keeps_existing_data() {
+        let date = Local::now().date_naive();
+        let mut app = test_app(app_data(vec![usage_event_on(
+            date, "ses_old", "openai", "gpt-5", 10,
+        )]));
+        app.refresh_in_progress = true;
+
+        app.apply_data_refresh_result(
+            Err("database locked".to_string()),
+            Local
+                .with_ymd_and_hms(date.year(), date.month(), date.day(), 10, 0, 0)
+                .single()
+                .unwrap(),
+        );
+
+        assert!(!app.refresh_in_progress);
+        assert_eq!(app.snapshot.overview.total_tokens, 10);
+        assert_eq!(app.data.events[0].session_id, "ses_old");
     }
 }
